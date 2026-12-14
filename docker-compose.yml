@@ -35,6 +35,11 @@ services:
       nofile:
         soft: 65535
         hard: 65535
+    ports:                    # ← NUEVO
+      - target: 3306          # ← NUEVO
+        published: 3307       # ← NUEVO
+        protocol: tcp         # ← NUEVO
+        mode: host            # ← NUEVO
     networks:
       - traefik
     healthcheck:
