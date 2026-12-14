@@ -1,17 +1,16 @@
 # CRM-1106 (MT-10) - dedicated MySQL 8.4 engine for the CRM, in its own Swarm stack (DA-07).
-#
-#   CRM_DB_BUFFER_POOL_SIZE=... CRM_DB_MAX_CONNECTIONS=... LOKI_URL=... [CRM_DB_MONITORING_NETWORK=...] \
-#     docker stack deploy -c deploy/crm-db/docker-stack.yml crm-db
-#
-# Prerequisites, sizing formulas, monitoring and rollback: docs/runbooks/crm-db-stack.md.
-# - One engine, one replica, pinned to the node labelled crm-db=true (local volume: two engines must never share it).
-# - No published port: applications reach it over the external overlay network `crm-db`, Prometheus reaches the
-#   exporter over the monitoring network.
-# - Passwords only from Swarm secrets. Configs are immutable: a change to my.cnf or the init script is a new `_vN` name.
-# - tests/unit/crm-db-stack.test.ts guards this file.
+# Portainer variant of docker-stack.yml: stack `crm-db-tenant`, deployed from Portainer's web editor.
+# Engine host for the CRM: crm-db-tenant_mysql-tenant:3306 (network traefik).
+# - One engine, one replica, pinned to ${NODE} (e.g. `node.hostname == worker3`; local volume: two engines must
+#   never share it).
+# - No published port. Traefik ignores these services (traefik.enable=false).
+# - Passwords only from Swarm secrets (crm_db_root_password, crm_db_exporter_cnf). Configs are external and immutable,
+#   created in Portainer from my.cnf (crm_db_cnf_v1) and initdb/10-exporter-user.sh (crm_db_initdb_exporter_v1);
+#   a change is a new `_vN` config.
+# - Stack variables: NODE, LOKI_URL, CRM_DB_BUFFER_POOL_SIZE (default 1G), CRM_DB_MAX_CONNECTIONS (default 500).
 
 services:
-  mysql:
+  mysql-tenant:
     image: mysql:8.4.13
     command:
       - mysqld
@@ -46,14 +45,16 @@ services:
       retries: 10
       start_period: 60s
     deploy:
+      replicas: 1
       placement:
         constraints:
           - ${NODE}
       restart_policy:
         condition: on-failure
-        max_attempts: 3
       update_config:
         order: stop-first
+      labels:
+        traefik.enable: "false"
     logging:
       driver: loki
       options:
@@ -69,19 +70,20 @@ services:
     image: prom/mysqld-exporter:v0.21.0
     command:
       - --config.my-cnf=/run/secrets/crm_db_exporter_cnf
-      - --mysqld.address=mysql:3306
+      - --mysqld.address=crm-db-tenant_mysql-tenant:3306
     secrets:
       - crm_db_exporter_cnf
     networks:
       - traefik
     deploy:
+      replicas: 1
       placement:
         constraints:
           - ${NODE}
       restart_policy:
         condition: on-failure
-        max_attempts: 3
       labels:
+        traefik.enable: "false"
         # For Prometheus Swarm service discovery; inert when infra scrapes a static target.
         prometheus.scrape: "true"
         prometheus.port: "9104"
@@ -97,16 +99,19 @@ services:
         max-file: "3"
 
   # Ships the slow query log to Loki: the engine writes it to crm-db-logs (my.cnf explains why it cannot be stderr),
-  # and this sidecar tails the file to its own stdout, under the same logging block.
+  # and this sidecar tails the file to its own stdout. Same node as the engine (local volume).
   slowlog:
     image: busybox:1.37
     command: ["sh", "-c", "touch /tmp/ready; exec tail -n0 -F /var/log/mysql/slow.log"]
     volumes:
       - crm-db-logs:/var/log/mysql:ro
     deploy:
+      replicas: 1
       placement:
         constraints:
           - ${NODE}
+      restart_policy:
+        condition: on-failure
     logging:
       driver: loki
       options:
@@ -123,7 +128,7 @@ networks:
     name: traefik
     external: true
 
-# Fixed names (no stack prefix), so the runbook's backup and cleanup commands name them exactly.
+# Fixed names (no stack prefix), so backup and cleanup commands name them exactly.
 volumes:
   crm-db-data:
     driver: local
