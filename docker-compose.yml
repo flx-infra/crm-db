@@ -143,6 +143,6 @@ secrets:
 
 configs:
   crm_db_cnf_v1:
-    file: ./my.cnf
+    external: true
   crm_db_initdb_exporter_v1:
-    file: ./initdb/10-exporter-user.sh
+    external: true
