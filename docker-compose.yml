@@ -104,12 +104,9 @@ services:
     volumes:
       - crm-db-logs:/var/log/mysql:ro
     deploy:
-      replicas: 1
       placement:
         constraints:
-          - node.labels.crm-db == true
-      restart_policy:
-        condition: on-failure
+          - ${NODE}
     logging:
       driver: loki
       options:
