@@ -1,0 +1,148 @@
+# CRM-1106 (MT-10) - dedicated MySQL 8.4 engine for the CRM, in its own Swarm stack (DA-07).
+#
+#   CRM_DB_BUFFER_POOL_SIZE=... CRM_DB_MAX_CONNECTIONS=... LOKI_URL=... [CRM_DB_MONITORING_NETWORK=...] \
+#     docker stack deploy -c deploy/crm-db/docker-stack.yml crm-db
+#
+# Prerequisites, sizing formulas, monitoring and rollback: docs/runbooks/crm-db-stack.md.
+# - One engine, one replica, pinned to the node labelled crm-db=true (local volume: two engines must never share it).
+# - No published port: applications reach it over the external overlay network `crm-db`, Prometheus reaches the
+#   exporter over the monitoring network.
+# - Passwords only from Swarm secrets. Configs are immutable: a change to my.cnf or the init script is a new `_vN` name.
+# - tests/unit/crm-db-stack.test.ts guards this file.
+
+services:
+  mysql:
+    image: mysql:8.4.13
+    command:
+      - mysqld
+      - --innodb-buffer-pool-size=${CRM_DB_BUFFER_POOL_SIZE:-1G}
+      - --max-connections=${CRM_DB_MAX_CONNECTIONS:-500}
+    environment:
+      MYSQL_ROOT_PASSWORD_FILE: /run/secrets/crm_db_root_password
+    secrets:
+      - crm_db_root_password
+      - crm_db_exporter_cnf
+    configs:
+      - source: crm_db_cnf_v1
+        target: /etc/mysql/conf.d/crm.cnf
+        mode: 0444
+      - source: crm_db_initdb_exporter_v1
+        target: /docker-entrypoint-initdb.d/10-exporter-user.sh
+        mode: 0444
+    volumes:
+      - crm-db-data:/var/lib/mysql
+      - crm-db-logs:/var/log/mysql
+    ulimits:
+      nofile:
+        soft: 65535
+        hard: 65535
+    networks:
+      - traefik
+    healthcheck:
+      # `ping` reports alive even when access is denied, so it needs no password.
+      test: ["CMD", "mysqladmin", "ping", "-h", "127.0.0.1", "--silent"]
+      interval: 15s
+      timeout: 5s
+      retries: 10
+      start_period: 60s
+    deploy:
+      placement:
+        constraints:
+          - ${NODE}
+      restart_policy:
+        condition: on-failure
+        max_attempts: 3
+      update_config:
+        order: stop-first
+    logging:
+      driver: loki
+      options:
+        loki-url: ${LOKI_URL}
+        loki-batch-size: "100"
+        loki-retries: "2"
+        loki-max-backoff: "1s"
+        loki-timeout: "5s"
+        max-size: "50m"
+        max-file: "3"
+
+  mysqld-exporter:
+    image: prom/mysqld-exporter:v0.21.0
+    command:
+      - --config.my-cnf=/run/secrets/crm_db_exporter_cnf
+      - --mysqld.address=mysql:3306
+    secrets:
+      - crm_db_exporter_cnf
+    networks:
+      - traefik
+    deploy:
+      placement:
+        constraints:
+          - ${NODE}
+      restart_policy:
+        condition: on-failure
+        max_attempts: 3
+      labels:
+        # For Prometheus Swarm service discovery; inert when infra scrapes a static target.
+        prometheus.scrape: "true"
+        prometheus.port: "9104"
+    logging:
+      driver: loki
+      options:
+        loki-url: ${LOKI_URL}
+        loki-batch-size: "100"
+        loki-retries: "2"
+        loki-max-backoff: "1s"
+        loki-timeout: "5s"
+        max-size: "50m"
+        max-file: "3"
+
+  # Ships the slow query log to Loki: the engine writes it to crm-db-logs (my.cnf explains why it cannot be stderr),
+  # and this sidecar tails the file to its own stdout, under the same logging block.
+  slowlog:
+    image: busybox:1.37
+    command: ["sh", "-c", "touch /tmp/ready; exec tail -n0 -F /var/log/mysql/slow.log"]
+    volumes:
+      - crm-db-logs:/var/log/mysql:ro
+    deploy:
+      replicas: 1
+      placement:
+        constraints:
+          - node.labels.crm-db == true
+      restart_policy:
+        condition: on-failure
+    logging:
+      driver: loki
+      options:
+        loki-url: ${LOKI_URL}
+        loki-batch-size: "100"
+        loki-retries: "2"
+        loki-max-backoff: "1s"
+        loki-timeout: "5s"
+        max-size: "50m"
+        max-file: "3"
+
+networks:
+  traefik:
+    name: traefik
+    external: true
+
+# Fixed names (no stack prefix), so the runbook's backup and cleanup commands name them exactly.
+volumes:
+  crm-db-data:
+    driver: local
+    name: crm-db-data
+  crm-db-logs:
+    driver: local
+    name: crm-db-logs
+
+secrets:
+  crm_db_root_password:
+    external: true
+  crm_db_exporter_cnf:
+    external: true
+
+configs:
+  crm_db_cnf_v1:
+    file: ./my.cnf
+  crm_db_initdb_exporter_v1:
+    file: ./initdb/10-exporter-user.sh
