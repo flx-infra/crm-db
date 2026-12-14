@@ -1,6 +1,6 @@
 # CRM-1106 (MT-10) - dedicated MySQL 8.4 engine for the CRM, in its own Swarm stack (DA-07).
 # Portainer variant of docker-stack.yml: stack `crm-db-tenant`, deployed from Portainer's web editor.
-# Engine host for the CRM: crm-db-tenant_mysql-tenant:3306 (network traefik).
+# Engine host for the CRM: crm-db-tenant_mysql-tenant:3306 (network traefik-network, the same one Traefik is on).
 # - One engine, one replica, pinned to ${NODE} (e.g. `node.hostname == worker3`; local volume: two engines must
 #   never share it).
 # - No published port. Traefik ignores these services (traefik.enable=false).
@@ -125,7 +125,7 @@ services:
 
 networks:
   traefik:
-    name: traefik
+    name: traefik-network
     external: true
 
 # Fixed names (no stack prefix), so backup and cleanup commands name them exactly.
